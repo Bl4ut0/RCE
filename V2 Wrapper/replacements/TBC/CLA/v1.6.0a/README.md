@@ -27,5 +27,5 @@ wrapper with the previous one-request-at-a-time Consumables implementation
 remains API-compatible, but does not provide the request-count reduction needed
 to address the observed IP-level `429` failures.
 
-See [Migration Notes](../../../docs/MIGRATION_NOTES.md) for the developer-facing
+See [Migration Notes](../../../../docs/MIGRATION_NOTES.md) for the developer-facing
 integration explanation.

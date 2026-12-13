@@ -60,8 +60,8 @@ To maintain order across multiple deployment tracks and game eras, the project u
 * [Docs/VERSION_ORGANIZATION.md](VERSION_ORGANIZATION.md): Target era attributions and version-specific support matrix.
 
 ### B. Formatting & Linking Rules
-* **No Local Paths**: Never use hardcoded absolute local development paths (e.g. `c:/Dev Projects/` or `/Users/username/...`). Always use relative paths (`../Self-Hosted Proxy`) or place-holders.
-* **Codebase Links**: Always link to files and directories using standard markdown link syntax with the `file:///` scheme (e.g. `[server.js](file:///c:/Dev Projects/Report Card Enhancements/Self-Hosted Proxy/server.js)`). Use relative links where appropriate in the repository, but ensure absolute paths are normalized for local runtime tools.
+* **No Local Paths**: Never use hardcoded absolute local development paths (e.g., `c:/Dev Projects/` or `/Users/username/...`). Always use relative paths (`../Self-Hosted Proxy/server.js`) or placeholders.
+* **Codebase Links**: Always link to repository files and directories using standard relative markdown links (e.g., `[server.js](../Self-Hosted%20Proxy/server.js)`). Do not commit `file:///` URIs into repository markdown files.
 * **Markdown Alerts**: Use GitHub alerts (`> [!NOTE]`, `> [!IMPORTANT]`, `> [!WARNING]`) strategically to highlight critical settings, breaking changes, or user actions.
 
 ---

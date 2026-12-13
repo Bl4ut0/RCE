@@ -64,13 +64,16 @@ DISCOVERED / LIVE / STABILIZING
   -> RPB_RUNNING: RPB_ALL_DATA
   -> RPB_EXPORT_ROLES
   -> COMPLETE
+  [or terminal retry exhaustion / missing export callback -> FAILED]
 ```
 
-Before dispatch, n8n records the stage, correlation ID, heartbeat, attempt counters, and lease expiry. A matching successful callback advances the stage. Failed callbacks record the error and return control to the watchdog instead of immediately redispatching the same action. Duplicate, stale, and out-of-order callbacks are ignored.
+Before dispatch, n8n conditionally records the stage, unique per-attempt correlation ID, heartbeat, attempt counters, and lease expiry. A matching successful callback advances the stage and rotates the token. Failed callbacks also consume their token, record a retry deadline, and return control to the watchdog. Duplicate, stale, and out-of-order callbacks return no items and perform no ledger writes.
 
-## Recovery
+## Recovery and Failure Isolation
 
-Each dispatched checkpoint receives a ten-minute lease. If no valid callback updates the row before expiry, the watchdog retries only that checkpoint. Completed checkpoints are not replayed.
+Each dispatched checkpoint receives a ten-minute lease. No first-stage exception shortens it. If no valid callback arrives before expiry, the watchdog can retry a non-export checkpoint with a new token, subject to the retry limit (3 attempts). When retry attempts are exhausted or an export callback is missing, the report transitions to `FAILED`. This releases the active processing lane so subsequent queued reports continue processing rather than indefinitely deadlocking the queue and scanner. Completed checkpoints are not replayed.
+
+Rate limits and sheet cooldowns record an absolute retry time plus a one-minute safety margin. The watchdog and scanner honor that deadline instead of repeatedly calling a blocked API. Scans are deferred while a report owns the processing lane; this avoids adding scanner traffic during sheet generation.
 
 Apps Script also maintains a per-document lock. Repeating `setReportId` for the same report resumes the existing lock; a different report receives a busy response until the lock expires or is released.
 
@@ -78,4 +81,4 @@ Apps Script also maintains a per-document lock. Repeating `setReportId` for the 
 
 The ledger and active-state guard are the shared serialization mechanism for CLA and RPB. Do not activate legacy monitor, intake, or queue workflows that write to the same sheets or ledger.
 
-The current Data Table selection/update sequence is not a transactional compare-and-set lock. Deployments that can run multiple watchdog executions concurrently should add an atomic external lock or single-consumer execution lane as a future hardening step.
+Checkpoint updates match the row ID, previous state, previous attempt token, and previous heartbeat in the database update filter. Only the claim returning the expected new token and stage can dispatch. This protects competing callback/watchdog updates for the selected report. It is not a lock against manual sheet runs, unrelated workflows, or other writers bypassing these conditions. Keep a single coordinator for each sheet pair; do not treat this as a distributed lock shared with arbitrary callers.

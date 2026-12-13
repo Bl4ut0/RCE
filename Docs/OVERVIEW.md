@@ -9,6 +9,18 @@ This repo is a patch and automation layer for two third-party Google Apps Script
 
 CLA and RPB remain physically separate upstream sheets, Apps Script projects, and deployment URLs. In automation, however, the runtime boundary is the expansion lane: one configured CLA/RPB sheet pair, one queue, and one WarcraftLogs API budget for that expansion.
 
+## RCE Ecosystem
+
+| Repository | Scope |
+|---|---|
+| **RCE** *(this repo)* | Core enhancements, n8n automation, proxy infrastructure, and the WCL adapter layer. |
+| **RCE-Ports** *(planned)* | Standalone V2 migration ports for all CLA/RPB sheets across supported game eras. |
+| **RCE-Forever** | Forever release / port of the CLA and RPB sheets. |
+| **RCE-Proxy** | 1-click Cloudflare Worker deployment mirror (`Bl4ut0/RCE-Proxy`). |
+
+> [!NOTE]
+> **Planned V1 Sunset & Restructuring**: As the ecosystem completes the V1 → V2 migration, legacy V1 features in `RCE` will be retired/sunsetted and the repository will be restructured around a **V2-only adapter** with core enhancements, automation, and proxy support.
+
 ## Upstream Credit
 
 The upstream CLA/RPB sheets are third-party community tools. This project does not claim ownership of those sheets; it adds local documentation, Worker proxy support, Warcraft Logs request-control scaffolding, automation patches, and Warcraft Logs API wrapper scaffolding around them.
@@ -136,7 +148,9 @@ Original Code/
 | `Discord Proxy/` (legacy) | Yes | Legacy Worker relay and documentation. |
 | `WCL Proxy/` (legacy) | Yes | Legacy WCL API proxy scaffold and documentation. |
 | `n8n Automations/` | Yes | Apps Script patch files for automation and orchestration. |
+| `Portal Template/` | Yes | Optional deployment-neutral Discord OAuth and role-gated manual intake portal. |
 | `V2 Wrapper/` | Yes | Warcraft Logs V1/V2 compatibility wrapper and version-specific replacement sets. |
+| `tests/` | Yes | V1 ↔ V2 API comparison suite, RPB query verification, and Excel comparison tools. |
 | `Docs/` | Yes | Project guidance, architecture overview, troubleshooting, versioning, and developer guidelines. |
 
 ## Automation Flow

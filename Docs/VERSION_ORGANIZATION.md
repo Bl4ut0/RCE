@@ -8,6 +8,12 @@ Credits are listed directly by era. Release state describes what this repo curre
 
 Community Discord: https://discord.gg/nGvt5zH
 
+## Repository Distribution by Track
+
+- **RCE** *(this repo)*: Core enhancements, n8n automation, proxy infrastructure, and the WCL adapter layer (transitioning to V2-only after V1 sunset/restructuring).
+- **RCE-Ports** *(planned)*: Standalone V2 migration ports for all CLA/RPB sheets across supported game eras.
+- **RCE-Forever**: The Forever release / port of the CLA and RPB sheets.
+
 ## Support Matrix
 
 | Era / Version Family | CLA Upstream Credit | RPB Upstream Credit | Repo Release State |

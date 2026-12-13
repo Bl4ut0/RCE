@@ -61,6 +61,7 @@ var RPB_LOCK_TIME_    = 'RPB_LOCK_TIME';      // ISO timestamp when lock was acq
 var RPB_LOCK_TTL_MIN_ = 30;                   // minutes before a lock is considered stale
 var RPB_INSTR_SHEET_  = 'Instructions';        // sheet name containing E11
 var RPB_REPORT_CELL_  = 'E11';                 // cell the scripts read the report ID from
+var RPB_OUTPUT_URL_CELL_ = 'E4';               // cell where generateRoleSheets() writes the generated report sheet URL
 // NOTE: E9 = WarcraftLogs API token, E15 = Discord webhook — both read by scripts, not touched here.
 
 
@@ -81,6 +82,30 @@ var RPB_REPORT_CELL_  = 'E11';                 // cell the scripts read the repo
  * @param {Object} e - Apps Script event object
  * @return {ContentService.TextOutput} JSON response
  */
+/**
+ * Headless UI shim: suppresses SpreadsheetApp.getUi() alerts when running in Web App / automation mode.
+ */
+(function installHeadlessUiShim_() {
+  try {
+    var realGetUi = SpreadsheetApp.getUi;
+    SpreadsheetApp.getUi = function() {
+      try {
+        return realGetUi.call(SpreadsheetApp);
+      } catch (uiErr) {
+        return {
+          alert: function(msg) { Logger.log('[HEADLESS UI ALERT SUPPRESSED]: ' + msg); },
+          prompt: function(msg) { Logger.log('[HEADLESS UI PROMPT SUPPRESSED]: ' + msg); return { getSelectedButton: function() { return null; }, getResponseText: function() { return ''; } }; },
+          showModalDialog: function() {},
+          showModelessDialog: function() {},
+          showSidebar: function() {}
+        };
+      }
+    };
+  } catch (e) {
+    Logger.log('[RPB_Patch_n8n] Could not patch getUi: ' + e.message);
+  }
+})();
+
 function doPost(e) {
   var startTime = new Date();
   var body;
@@ -270,11 +295,20 @@ function executePhasedRun_(startTime) {
   // Release lock regardless of outcome — failure shouldn't permanently block the queue
   releaseLock_();
 
+  var finalOutputUrl = null;
+  for (var rIdx = results.length - 1; rIdx >= 0; rIdx--) {
+    if (results[rIdx] && results[rIdx].outputUrl) {
+      finalOutputUrl = results[rIdx].outputUrl;
+      break;
+    }
+  }
+
   return {
     action: 'runFull',
     project: 'RPB',
     phases: RPB_PHASE_SEQUENCE_,
     phaseResults: results,
+    outputUrl: finalOutputUrl,
     status: overallStatus,
     errors: totalErrors,
     duration_ms: new Date() - startTime,
@@ -330,6 +364,9 @@ function executeAction_(action, options, startTime) {
     if (typeof fn === 'function') {
       fn(options);
       result.status = 'complete';
+      if (action === 'runExport') {
+        result.outputUrl = readRPBExportOutputUrl_();
+      }
     } else {
       var notFoundErr = 'Function "' + fnName + '" not found in global scope. '
         + 'Verify the function name in RPB_ACTION_MAP_ matches the core script.';
@@ -348,6 +385,32 @@ function executeAction_(action, options, startTime) {
   result.duration_ms = new Date() - startTime;
   verboseLog_('[RPB_Patch] Done: ' + action + ' in ' + result.duration_ms + 'ms | ' + result.status);
   return result;
+}
+
+/**
+ * Reads the generated RPB report Google Sheet URL from All!E4
+ * (falling back to Instructions!E4 or the active sheet's E4) after generateRoleSheets() completes.
+ *
+ * @return {string|null}
+ */
+function readRPBExportOutputUrl_() {
+  try {
+    SpreadsheetApp.flush();
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) return null;
+    var candidates = [ss.getSheetByName('All'), ss.getSheetByName(RPB_INSTR_SHEET_), ss.getActiveSheet()];
+    for (var i = 0; i < candidates.length; i++) {
+      var sheet = candidates[i];
+      if (!sheet) continue;
+      var range = sheet.getRange(RPB_OUTPUT_URL_CELL_);
+      var rich = range.getRichTextValue ? range.getRichTextValue() : null;
+      var url = (rich && rich.getLinkUrl && rich.getLinkUrl()) || String(range.getValue() || '').trim();
+      if (url && url.indexOf('https://') === 0) return url;
+    }
+  } catch (err) {
+    Logger.log('[RPB_Patch_n8n] Could not read export URL from ' + RPB_OUTPUT_URL_CELL_ + ': ' + err.message);
+  }
+  return null;
 }
 
 /**

@@ -2,6 +2,17 @@
 
 Automation patches are pre-1.0. Version numbers describe iteration state, not a stable public API.
 
+## [0.4.3] - 2026-09-01
+
+### Fixed
+
+- Fixed queue deadlock where retry-capped or held reports remained in `CLA_RUNNING` or `RPB_RUNNING`, permanently freezing both the Warcraft Logs scanner and queue dispatching.
+- Reports that exhaust the 3-attempt limit or experience missing export callbacks now transition to `FAILED` state, releasing the lane so subsequent queued reports continue processing.
+
+### Added
+
+- Operational queue manager CLI `tools/manage-queue.mjs` (`npm run queue`) to inspect the ledger, fail stuck reports, or re-queue failed reports.
+
 ## [0.4.2] - 2026-08-18
 
 ### Fixed

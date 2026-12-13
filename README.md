@@ -2,6 +2,20 @@
 
 Helper scripts, Cloudflare Worker and self-hosted VPS proxy support, Warcraft Logs API request-control scaffolding, and n8n automation patches for Combat Log Analytics (CLA) and Role Performance Breakdown (RPB).
 
+## RCE Ecosystem
+
+The project is organized into focused repositories to separate core enhancements, standalone sheet migrations, and proxy distribution:
+
+| Repository | Role |
+|---|---|
+| **RCE** *(this repo)* | Core enhancements, n8n automation, proxy infrastructure, and the V2 adapter layer. |
+| **RCE-Ports** *(planned)* | Standalone V2 migration ports for all CLA/RPB sheets across supported game eras. |
+| **RCE-Forever** | The Forever release / port of the CLA and RPB sheets. |
+| **RCE-Proxy** | Standalone mirror of `RCE-Proxy/` ([Bl4ut0/RCE-Proxy](https://github.com/Bl4ut0/RCE-Proxy)) for 1-click Cloudflare Worker deployment. |
+
+> [!NOTE]
+> **V1 → V2 Transition & Planned Restructuring**: As Warcraft Logs migrates from V1 to V2, legacy V1-specific compatibility features in `RCE` will be retired/sunsetted. At that point, this GitHub repository will undergo a restructuring to transition to a **V2-only adapter** focused on core enhancements, automation, and proxy support, while standalone sheet ports live in `RCE-Ports` and the Forever release lives in `RCE-Forever`.
+
 ## Folder Guide
 
 | Folder | Purpose |
@@ -102,7 +116,8 @@ For advanced users who want to run the proxy on an unshared dedicated IP (to com
 - [x] **Phase 3: Self-Hosted Docker System**: Deliver production-ready Docker Compose setups ([Self-Hosted Proxy/](Self-Hosted%20Proxy/)) for VPS (Caddy auto-HTTPS) and local home servers.
 - [x] **Phase 4: TBC v1.6.0a End-to-End & Request Pacing**: Apply replacement sets for TBC CLA and RPB v1.6.0a with client-side rate-limit pacing (`WCL_Compat.gs`) to ensure safe fetch intervals and output parity.
 - [x] **Phase 5: n8n Automations & Pipeline Validation**: Unified monitor/manual intake, checkpointed CLA → RPB queue, deduplication, timeout recovery, scrubbed import template, and public operations documentation.
-- [ ] **Phase 6: Expand Game Version Support**: Update and verify replacement sets across other game eras (Vanilla, Season of Discovery, WotLK, MoP, Cataclysm).
+- [ ] **Phase 6: Expand Game Version Support & `RCE-Ports`**: Stand up `RCE-Ports` for standalone V2 migration ports across game eras (Vanilla, Season of Discovery, WotLK, MoP, Cataclysm) alongside `RCE-Forever` for the Forever release.
+- [ ] **Phase 7: V1 Sunset & V2-Only Restructuring**: Retire legacy V1 compatibility paths and restructure `RCE` around the V2-only adapter, core enhancements, n8n automation, and proxy support.
 
 ## Credits
 

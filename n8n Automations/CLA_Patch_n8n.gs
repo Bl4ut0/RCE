@@ -107,6 +107,7 @@ var CLA_LOCK_TIME_   = 'CLA_LOCK_TIME';      // ISO timestamp when lock was acqu
 var CLA_LOCK_TTL_MIN_ = 30;                  // minutes before a lock is considered stale
 var CLA_INSTR_SHEET_ = 'Instructions';        // sheet name containing E11
 var CLA_REPORT_CELL_ = 'E11';                 // cell the scripts read the report ID from
+var CLA_OUTPUT_URL_CELL_ = 'B27';             // cell where exportSheets() writes the generated report sheet URL
 var CLA_SUPPRESS_CORE_DISCORD_DEFAULT_ = false; // keep sheet-managed announcements enabled by default
 
 
@@ -137,6 +138,30 @@ var CLA_SUPPRESS_CORE_DISCORD_DEFAULT_ = false; // keep sheet-managed announceme
  * @param {Object} e - Apps Script event object
  * @return {ContentService.TextOutput} JSON response
  */
+/**
+ * Headless UI shim: suppresses SpreadsheetApp.getUi() alerts when running in Web App / automation mode.
+ */
+(function installHeadlessUiShim_() {
+  try {
+    var realGetUi = SpreadsheetApp.getUi;
+    SpreadsheetApp.getUi = function() {
+      try {
+        return realGetUi.call(SpreadsheetApp);
+      } catch (uiErr) {
+        return {
+          alert: function(msg) { Logger.log('[HEADLESS UI ALERT SUPPRESSED]: ' + msg); },
+          prompt: function(msg) { Logger.log('[HEADLESS UI PROMPT SUPPRESSED]: ' + msg); return { getSelectedButton: function() { return null; }, getResponseText: function() { return ''; } }; },
+          showModalDialog: function() {},
+          showModelessDialog: function() {},
+          showSidebar: function() {}
+        };
+      }
+    };
+  } catch (e) {
+    Logger.log('[CLA_Patch_n8n] Could not patch getUi: ' + e.message);
+  }
+})();
+
 function doPost(e) {
   var startTime = new Date();
   var body;
@@ -360,12 +385,21 @@ function executePassList_(options, startTime) {
     releaseLock_('CLA');
   }
 
+  var finalOutputUrl = null;
+  for (var rIdx = results.length - 1; rIdx >= 0; rIdx--) {
+    if (results[rIdx] && results[rIdx].outputUrl) {
+      finalOutputUrl = results[rIdx].outputUrl;
+      break;
+    }
+  }
+
   return {
     action: 'runPasses',
     project: 'CLA',
     passes: requestedPasses,
     finalStep: CLA_FINAL_STEP_,
     passResults: results,
+    outputUrl: finalOutputUrl,
     status: overallStatus,
     errors: totalErrors,
     duration_ms: new Date() - startTime,
@@ -416,6 +450,9 @@ function executeAction_(action, options, startTime) {
         fn(options);
       }
       result.status = 'complete';
+      if (action === CLA_FINAL_STEP_) {
+        result.outputUrl = readCLAExportOutputUrl_();
+      }
     } else {
       var notFoundErr = 'Function "' + fnName + '" not found in global scope. '
         + 'Update CLA_ACTION_MAP_ in CLA_Patch_n8n.gs to match your project\'s function names. '
@@ -458,6 +495,32 @@ function activateSheetForAction_(action) {
     }
   }
   throw new Error('No CLA sheet tab matched action ' + action);
+}
+
+/**
+ * Reads the generated CLA report Google Sheet URL from Instructions!B27
+ * (falling back to the active sheet's B27) after exportSheets() completes.
+ *
+ * @return {string|null}
+ */
+function readCLAExportOutputUrl_() {
+  try {
+    SpreadsheetApp.flush();
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) return null;
+    var candidates = [ss.getSheetByName(CLA_INSTR_SHEET_), ss.getActiveSheet()];
+    for (var i = 0; i < candidates.length; i++) {
+      var sheet = candidates[i];
+      if (!sheet) continue;
+      var range = sheet.getRange(CLA_OUTPUT_URL_CELL_);
+      var rich = range.getRichTextValue ? range.getRichTextValue() : null;
+      var url = (rich && rich.getLinkUrl && rich.getLinkUrl()) || String(range.getValue() || '').trim();
+      if (url && url.indexOf('https://') === 0) return url;
+    }
+  } catch (err) {
+    Logger.log('[CLA_Patch_n8n] Could not read export URL from ' + CLA_OUTPUT_URL_CELL_ + ': ' + err.message);
+  }
+  return null;
 }
 
 /**

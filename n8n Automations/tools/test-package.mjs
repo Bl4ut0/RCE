@@ -11,7 +11,7 @@ const template = readJson(path.join(automationRoot, 'workflows', 'rce-unified.te
 const schema = readJson(path.join(automationRoot, 'schema', 'rce_reports.json'));
 
 assert(template.name === '__RCE_WORKFLOW_NAME__', 'Workflow name must remain a placeholder.');
-assert(template.nodes.length === 37, `Expected 37 workflow nodes, found ${template.nodes.length}.`);
+assert(template.nodes.length === 38, `Expected 38 workflow nodes, found ${template.nodes.length}.`);
 assert(!('id' in template), 'Public workflow template must not contain a live workflow ID.');
 assert(template.settings?.availableInMCP === false, 'Public workflow should not expose MCP access by default.');
 
@@ -58,6 +58,7 @@ function classifyReports({ nowMs, reports, ledgerRows = [] }) {
   return vm.runInNewContext(`(() => {${classifierNode.parameters.jsCode}})()`, {
     Date: FixedDate,
     $: (name) => {
+      if (name === 'Load Ledger for Warcraft Logs Monitor') return { all: () => ledgerRows.map(json => ({json})) };
       assert(name === 'Fetch Guild Reports from Warcraft Logs', `Unexpected classifier node lookup: ${name}`);
       return {
         first: () => ({ json: { body: { data: { reportData: { reports: { data: reports } } } } } }),

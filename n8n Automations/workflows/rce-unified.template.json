@@ -59,7 +59,7 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "language": "javaScript",
-        "jsCode": "const rows=$input.all().map(i=>i.json).filter(r=>r.id&&r.report_code);\nconst now=Date.now();\nconst active=rows.filter(r=>r.state==='CLA_RUNNING'||r.state==='RPB_RUNNING').sort((a,b)=>Date.parse(a.processing_started_at||0)-Date.parse(b.processing_started_at||0))[0];\nif(active){\n  const expiry=Date.parse(active.lease_expires_at||0);\n  const priorRecoveryFailed=Number(active.stage_attempt_count||0)>1&&String(active.last_error||'').startsWith('Checkpoint lease expired;');\n  const retryAt=Date.parse(active.heartbeat_at||0)+2*60000;\n  const rpbSetupResponseLost=active.stage==='RPB_ALL_DATA'&&Number(active.stage_attempt_count||0)===1&&Boolean(active.callback_received_at)&&retryAt<=now;\n  if(priorRecoveryFailed&&retryAt>now)return[{json:{hasWork:false,state:'WAITING',active_report:active.report_code,stage:active.stage}}];\n  if(!rpbSetupResponseLost&&!priorRecoveryFailed&&(!expiry||expiry>now))return[{json:{hasWork:false,state:'WAITING',active_report:active.report_code,stage:active.stage}}];\n  return[{json:{...active,hasWork:true,recovery:true,correlation_id:String(active.correlation_id||active.execution_id||$execution.id),execution_id:String(active.correlation_id||active.execution_id||$execution.id),stage_attempt_count:Number(active.stage_attempt_count||0)+1,heartbeat_at:new Date().toISOString(),lease_expires_at:new Date(now+10*60000).toISOString(),last_error:''}}];\n}\nconst completed=new Set(rows.filter(r=>r.state==='COMPLETE').map(r=>r.report_code));\nconst queued=rows.filter(r=>r.state==='QUEUED'&&!completed.has(r.report_code)).sort((a,b)=>Date.parse(a.queued_at||a.createdAt||0)-Date.parse(b.queued_at||b.createdAt||0));\nconst row=queued[0];\nif(!row)return[{json:{hasWork:false,state:'IDLE'}}];\nreturn[{json:{...row,hasWork:true,recovery:false,state:'CLA_RUNNING',stage:'CLA_GEAR_ISSUES',processing_started_at:new Date().toISOString(),attempt_count:Number(row.attempt_count||0)+1,stage_attempt_count:1,correlation_id:String($execution.id),execution_id:String($execution.id),heartbeat_at:new Date().toISOString(),lease_expires_at:new Date(now+10*60000).toISOString(),last_error:''}}];"
+        "jsCode": "function retryInfo(row) {\n  const text = String(row.last_error || '');\n  if (text.startsWith('RCE_RETRY ')) {\n    try { return JSON.parse(text.slice(10)); } catch { return { kind: 'manual', message: text }; }\n  }\n  // Honor pre-upgrade cooldowns without rewriting their ledger rows.\n  if (/cooldown|rate.limit|status 429|too many requests/i.test(text)) {\n    const seconds = Number(text.match(/(?:approximately|after:?)\\s*(\\d+)\\s*seconds/i)?.[1] || 3600);\n    const observed = Date.parse(row.heartbeat_at || row.last_seen_at || row.updatedAt || 0);\n    return { kind: 'rate', notBefore: new Date(observed + seconds * 1000 + 60000).toISOString(), message: text };\n  }\n  return null;\n}\nfunction sharedCooldown(rows) {\n  return rows.reduce((latest, row) => {\n    const retry = retryInfo(row);\n    return retry?.kind === 'rate' ? Math.max(latest, Date.parse(retry.notBefore) || 0) : latest;\n  }, 0);\n}\nfunction attemptToken(stage, attempt) {\n  return 'rce2:' + $execution.id + ':' + stage + ':' + attempt;\n}\nfunction claim(row, changes) {\n  return { ...row, ...changes, _expected_id: row.id, _expected_state: row.state,\n    _expected_correlation: row.correlation_id ?? null, _expected_heartbeat: row.heartbeat_at ?? null };\n}\nfunction selectCheckpoint() {\n  const rows = $input.all().map(i => i.json).filter(r => r.id && r.report_code);\n  const now = Date.now(), iso = new Date(now).toISOString();\n  const activeRows = rows.filter(r => ['CLA_RUNNING', 'RPB_RUNNING'].includes(r.state));\n  if (activeRows.length > 1) return [{ json: { hasWork: false, state: 'NEEDS_ATTENTION', reason: 'Multiple active report rows; no automatic dispatch.' } }];\n  const active = activeRows[0];\n  const cooldown = sharedCooldown(rows);\n  if (cooldown > now) return [{ json: { hasWork: false, state: 'COOLDOWN', retry_at: new Date(cooldown).toISOString(), active_report: active?.report_code } }];\n  if (active) {\n    const retry = retryInfo(active);\n    if (retry?.kind === 'manual') {\n      return [{ json: claim(active, { hasWork: true, state: 'FAILED', correlation_id: attemptToken(active.stage, 'failed'), heartbeat_at: iso,\n        lease_expires_at: null, last_error: active.last_error }) }];\n    }\n    // The entire action lease is honored; no two-minute first-stage shortcut.\n    const expiry = Date.parse(active.lease_expires_at || '');\n    const retryAt = Math.max(expiry || Infinity, Date.parse(retry?.notBefore || '') || 0);\n    if (retryAt > now) return [{ json: { hasWork: false, state: 'WAITING', active_report: active.report_code, stage: active.stage, retry_at: active.lease_expires_at } }];\n    const modern = String(active.correlation_id || '').startsWith('rce2:');\n    const attempt = modern ? Number(active.stage_attempt_count || 1) + 1 : 2;\n    const uncertainExport = !active.last_error && ['CLA_EXPORT', 'RPB_EXPORT_ROLES'].includes(active.stage);\n    if (uncertainExport || (modern && attempt > 3 && retry?.kind !== 'rate')) {\n      const message = uncertainExport ? 'Export callback missing. Verify output before replaying export.' : 'Checkpoint retry limit reached. Inspect the sheet before resuming.';\n      return [{ json: claim(active, { hasWork: true, state: 'FAILED', correlation_id: attemptToken(active.stage, 'failed'), heartbeat_at: iso,\n        lease_expires_at: null, last_error: 'RCE_RETRY ' + JSON.stringify({ kind: 'manual', message }) }) }];\n    }\n    return [{ json: claim(active, { hasWork: true, recovery: true, correlation_id: attemptToken(active.stage, attempt),\n      execution_id: String($execution.id), stage_attempt_count: attempt, heartbeat_at: iso,\n      lease_expires_at: new Date(now + 10 * 60000).toISOString(), last_error: '' }) }];\n  }\n  const completed = new Set(rows.filter(r => r.state === 'COMPLETE').map(r => r.report_code));\n  const row = rows.filter(r => r.state === 'QUEUED' && !completed.has(r.report_code))\n    .sort((a, b) => Date.parse(a.queued_at || a.createdAt) - Date.parse(b.queued_at || b.createdAt))[0];\n  if (!row) return [{ json: { hasWork: false, state: 'IDLE' } }];\n  return [{ json: claim(row, { hasWork: true, state: 'CLA_RUNNING', stage: 'CLA_GEAR_ISSUES', processing_started_at: iso,\n    attempt_count: Number(row.attempt_count || 0) + 1, stage_attempt_count: 1,\n    correlation_id: attemptToken('CLA_GEAR_ISSUES', 1), execution_id: String($execution.id),\n    heartbeat_at: iso, lease_expires_at: new Date(now + 10 * 60000).toISOString(), last_error: '' }) }];\n}\nreturn selectCheckpoint();"
       }
     },
     {
@@ -115,9 +115,24 @@
         "filters": {
           "conditions": [
             {
-              "keyName": "report_code",
+              "keyName": "id",
               "condition": "eq",
-              "keyValue": "={{ $json.report_code }}"
+              "keyValue": "={{ $json._expected_id }}"
+            },
+            {
+              "keyName": "state",
+              "condition": "eq",
+              "keyValue": "={{ $json._expected_state }}"
+            },
+            {
+              "keyName": "correlation_id",
+              "condition": "={{ $json._expected_correlation == null ? 'isEmpty' : 'eq' }}",
+              "keyValue": "={{ $json._expected_correlation ?? '' }}"
+            },
+            {
+              "keyName": "heartbeat_at",
+              "condition": "={{ $json._expected_heartbeat == null ? 'isEmpty' : 'eq' }}",
+              "keyValue": "={{ $json._expected_heartbeat ?? '' }}"
             }
           ]
         },
@@ -257,14 +272,29 @@
           ],
           "attemptToConvertTypes": false,
           "matchingColumns": [],
-          "value": {},
-          "mappingMode": "autoMapInputData"
+          "value": {
+            "report_code": "={{ $json.report_code ?? null }}",
+            "state": "={{ $json.state ?? null }}",
+            "stage": "={{ $json.stage ?? null }}",
+            "processing_started_at": "={{ $json.processing_started_at ?? null }}",
+            "attempt_count": "={{ $json.attempt_count ?? null }}",
+            "stage_attempt_count": "={{ $json.stage_attempt_count ?? null }}",
+            "correlation_id": "={{ $json.correlation_id ?? null }}",
+            "execution_id": "={{ $json.execution_id ?? null }}",
+            "heartbeat_at": "={{ $json.heartbeat_at ?? null }}",
+            "lease_expires_at": "={{ $json.lease_expires_at ?? null }}",
+            "callback_received_at": "={{ $json.callback_received_at ?? null }}",
+            "completed_at": "={{ $json.completed_at ?? null }}",
+            "last_error": "={{ $json.last_error ?? null }}"
+          },
+          "mappingMode": "defineBelow"
         },
         "options": {
           "dryRun": false
         }
       },
-      "executeOnce": true
+      "executeOnce": true,
+      "alwaysOutputData": false
     },
     {
       "id": "f9f9b086-5dcb-4613-bc87-b8ce79d06375",
@@ -278,7 +308,7 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "language": "javaScript",
-        "jsCode": "const r=$input.first().json;\nconst map={CLA_GEAR_ISSUES:['CLA','runGearIssues'],CLA_GEAR_LISTING:['CLA','runGearListing'],CLA_CONSUMABLES:['CLA','runConsumables'],CLA_DRUMS:['CLA','runDrums'],CLA_SHADOW_RESISTANCE:['CLA','runSR'],CLA_EXPORT:['CLA','runCLA'],RPB_ALL_DATA:['RPB','runAllSheet'],RPB_EXPORT_ROLES:['RPB','runExport']};\nconst step=map[r.stage];\nconst lastError=String(r.last_error||'');\nconst callbackMustStop=lastError.startsWith('CLA ')||lastError.startsWith('RPB ')||lastError.startsWith('Ignored ');\nif(!step||callbackMustStop)return[{json:{...r,dispatch:false}}];\nreturn[{json:{...r,dispatch:true,project:step[0],action:step[1],callbackUrl:step[0]==='CLA'?'__RCE_PUBLIC_WEBHOOK_BASE_URL__/webhook/rce/v2/callback/cla-action':'__RCE_PUBLIC_WEBHOOK_BASE_URL__/webhook/rce/v2/callback/rpb-action'}}];"
+        "jsCode": "const r=$input.first().json;\nconst claimed=$('Keep Only Ledger Columns').item.json;\nif(r.correlation_id!==claimed.correlation_id||r.stage!==claimed.stage)return[];\nconst map={CLA_GEAR_ISSUES:['CLA','runGearIssues'],CLA_GEAR_LISTING:['CLA','runGearListing'],CLA_CONSUMABLES:['CLA','runConsumables'],CLA_DRUMS:['CLA','runDrums'],CLA_SHADOW_RESISTANCE:['CLA','runSR'],CLA_EXPORT:['CLA','runCLA'],RPB_ALL_DATA:['RPB','runAllSheet'],RPB_EXPORT_ROLES:['RPB','runExport']};\nconst step=map[r.stage];\nconst lastError=String(r.last_error||'');\nconst callbackMustStop=r.state==='FAILED'||lastError.startsWith('RCE_RETRY ')||lastError.startsWith('CLA ')||lastError.startsWith('RPB ')||lastError.startsWith('Ignored ');\nif(!step||callbackMustStop)return[{json:{...r,dispatch:false}}];\nreturn[{json:{...r,dispatch:true,project:step[0],action:step[1],callbackUrl:step[0]==='CLA'?'__RCE_PUBLIC_WEBHOOK_BASE_URL__/webhook/rce/v2/callback/cla-action':'__RCE_PUBLIC_WEBHOOK_BASE_URL__/webhook/rce/v2/callback/rpb-action'}}];"
       }
     },
     {
@@ -684,8 +714,9 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "language": "javaScript",
-        "jsCode": "const b=$('CLA Action Callback').first().json.body||$('CLA Action Callback').first().json;\nconst rows=$input.all().map(i=>i.json).filter(r=>r.id&&r.report_code===b.reportId);\nconst row=rows[0];\nif(!row)throw new Error('No ledger row for CLA callback '+b.reportId);\nif(b.project!=='CLA'||b.callbackStage!=='CLA_ACTION_COMPLETE'||!b.action||!b.correlationId)throw new Error('Invalid CLA action callback');\nif(String(row.correlation_id||row.execution_id)!==String(b.correlationId))return[{json:{hasNext:false,ignored:true,report_code:b.reportId,last_error:'Ignored stale CLA callback',message:'Stale CLA callback ignored'}}];\nconst expected={CLA_GEAR_ISSUES:'runGearIssues',CLA_GEAR_LISTING:'runGearListing',CLA_CONSUMABLES:'runConsumables',CLA_DRUMS:'runDrums',CLA_SHADOW_RESISTANCE:'runSR',CLA_EXPORT:'runCLA'};\nif(expected[row.stage]!==b.action)return[{json:{hasNext:false,ignored:true,report_code:b.reportId,last_error:'Ignored duplicate or out-of-order CLA callback',message:'Duplicate or out-of-order CLA callback ignored'}}];\nconst now=new Date();\nif(b.status!=='complete'&&b.status!=='skipped')return[{json:{report_code:b.reportId,correlation_id:String(b.correlationId),execution_id:String(b.correlationId),state:'CLA_RUNNING',stage:row.stage,stage_attempt_count:Number(row.stage_attempt_count||1),heartbeat_at:now.toISOString(),lease_expires_at:now.toISOString(),callback_received_at:now.toISOString(),last_error:'CLA '+b.action+' failed: '+JSON.stringify(b.errors||b.error||b),hasNext:false}}];\nconst next={runGearIssues:'CLA_GEAR_LISTING',runGearListing:'CLA_CONSUMABLES',runConsumables:'CLA_DRUMS',runDrums:'CLA_SHADOW_RESISTANCE',runSR:'CLA_EXPORT',runCLA:'RPB_ALL_DATA'}[b.action];\nreturn[{json:{report_code:b.reportId,correlation_id:String(b.correlationId),execution_id:String(b.correlationId),state:next.startsWith('RPB_')?'RPB_RUNNING':'CLA_RUNNING',stage:next,stage_attempt_count:1,heartbeat_at:now.toISOString(),lease_expires_at:new Date(now.getTime()+10*60000).toISOString(),callback_received_at:now.toISOString(),last_error:'',hasNext:true}}];"
-      }
+        "jsCode": "function retryInfo(row) {\n  const text = String(row.last_error || '');\n  if (text.startsWith('RCE_RETRY ')) {\n    try { return JSON.parse(text.slice(10)); } catch { return { kind: 'manual', message: text }; }\n  }\n  // Honor pre-upgrade cooldowns without rewriting their ledger rows.\n  if (/cooldown|rate.limit|status 429|too many requests/i.test(text)) {\n    const seconds = Number(text.match(/(?:approximately|after:?)\\s*(\\d+)\\s*seconds/i)?.[1] || 3600);\n    const observed = Date.parse(row.heartbeat_at || row.last_seen_at || row.updatedAt || 0);\n    return { kind: 'rate', notBefore: new Date(observed + seconds * 1000 + 60000).toISOString(), message: text };\n  }\n  return null;\n}\nfunction sharedCooldown(rows) {\n  return rows.reduce((latest, row) => {\n    const retry = retryInfo(row);\n    return retry?.kind === 'rate' ? Math.max(latest, Date.parse(retry.notBefore) || 0) : latest;\n  }, 0);\n}\nfunction attemptToken(stage, attempt) {\n  return 'rce2:' + $execution.id + ':' + stage + ':' + attempt;\n}\nfunction claim(row, changes) {\n  return { ...row, ...changes, _expected_id: row.id, _expected_state: row.state,\n    _expected_correlation: row.correlation_id ?? null, _expected_heartbeat: row.heartbeat_at ?? null };\n}\nfunction advanceCheckpoint(project) {\n  const request = $(project + ' Action Callback').first().json;\n  const b = request.body || request;\n  if (b.project !== project || b.callbackStage !== project + '_ACTION_COMPLETE' || !b.action || !b.correlationId) throw new Error('Invalid action callback');\n  const row = $input.all().map(i => i.json).find(r => r.id && r.report_code === b.reportId);\n  if (!row) throw new Error('No ledger row for action callback');\n  const expected = { CLA_GEAR_ISSUES: 'runGearIssues', CLA_GEAR_LISTING: 'runGearListing', CLA_CONSUMABLES: 'runConsumables',\n    CLA_DRUMS: 'runDrums', CLA_SHADOW_RESISTANCE: 'runSR', CLA_EXPORT: 'runCLA', RPB_ALL_DATA: 'runAllSheet', RPB_EXPORT_ROLES: 'runExport' };\n  // Ignored callbacks produce NO writes and NO dispatch. Rotate tokens on every result.\n  if (row.state !== project + '_RUNNING' || expected[row.stage] !== b.action || String(row.correlation_id) !== String(b.correlationId)) return [];\n  const now = Date.now(), iso = new Date(now).toISOString();\n  if (b.status !== 'complete' && b.status !== 'skipped') {\n    const message = JSON.stringify(b.errors || b.error || b);\n    const rate = b.error?.is429 || b.error?.type === 'RATE_LIMITED' || /cooldown|status 429|too many requests|rate.limit/i.test(message);\n    const seconds = Number(message.match(/(?:approximately|after:?)\\s*(\\d+)\\s*seconds/i)?.[1] || 3600);\n    const attempt = Number(row.stage_attempt_count || 1);\n    const manual = !rate && (b.error?.isAuthFailure || attempt >= 3);\n    const delay = rate ? seconds * 1000 + 60000 : Math.min(30, 5 * Math.pow(2, Math.max(0, attempt - 1))) * 60000;\n    const notBefore = new Date(now + delay).toISOString();\n    const retry = { kind: rate ? 'rate' : manual ? 'manual' : 'transient', notBefore, message };\n    return [{ json: claim(row, { state: manual ? 'FAILED' : row.state,\n      correlation_id: attemptToken(row.stage, manual ? 'failed' : 'settled'), heartbeat_at: iso,\n      lease_expires_at: manual ? null : notBefore, callback_received_at: iso,\n      last_error: 'RCE_RETRY ' + JSON.stringify(retry) }) }];\n  }\n  const next = { runGearIssues: 'CLA_GEAR_LISTING', runGearListing: 'CLA_CONSUMABLES', runConsumables: 'CLA_DRUMS',\n    runDrums: 'CLA_SHADOW_RESISTANCE', runSR: 'CLA_EXPORT', runCLA: 'RPB_ALL_DATA', runAllSheet: 'RPB_EXPORT_ROLES', runExport: 'COMPLETE' }[b.action];\n  const done = next === 'COMPLETE';\n  return [{ json: claim(row, { state: done ? 'COMPLETE' : next.startsWith('RPB_') ? 'RPB_RUNNING' : 'CLA_RUNNING',\n    stage: next, stage_attempt_count: 1, correlation_id: attemptToken(next, 1), execution_id: String($execution.id),\n    completed_at: done ? iso : row.completed_at, heartbeat_at: iso, callback_received_at: iso,\n    lease_expires_at: done ? null : new Date(now + 10 * 60000).toISOString(), last_error: '' }) }];\n}\nreturn advanceCheckpoint(\"CLA\");"
+      },
+      "alwaysOutputData": false
     },
     {
       "id": "28732ec9-8965-4945-abf9-52bcb87b61a5",
@@ -740,8 +771,9 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "language": "javaScript",
-        "jsCode": "const b=$('RPB Action Callback').first().json.body||$('RPB Action Callback').first().json;\nconst rows=$input.all().map(i=>i.json).filter(r=>r.id&&r.report_code===b.reportId);\nconst row=rows[0];\nif(!row)throw new Error('No ledger row for RPB callback '+b.reportId);\nif(b.project!=='RPB'||b.callbackStage!=='RPB_ACTION_COMPLETE'||!b.action||!b.correlationId)throw new Error('Invalid RPB action callback');\nif(String(row.correlation_id||row.execution_id)!==String(b.correlationId))return[{json:{hasNext:false,ignored:true,report_code:b.reportId,last_error:'Ignored stale RPB callback',message:'Stale RPB callback ignored'}}];\nconst expected={RPB_ALL_DATA:'runAllSheet',RPB_EXPORT_ROLES:'runExport'};\nif(expected[row.stage]!==b.action)return[{json:{hasNext:false,ignored:true,report_code:b.reportId,last_error:'Ignored duplicate or out-of-order RPB callback',message:'Duplicate or out-of-order RPB callback ignored'}}];\nconst now=new Date();\nif(b.status!=='complete'&&b.status!=='skipped')return[{json:{report_code:b.reportId,correlation_id:String(b.correlationId),execution_id:String(b.correlationId),state:'RPB_RUNNING',stage:row.stage,stage_attempt_count:Number(row.stage_attempt_count||1),heartbeat_at:now.toISOString(),lease_expires_at:now.toISOString(),callback_received_at:now.toISOString(),last_error:'RPB '+b.action+' failed: '+JSON.stringify(b.errors||b.error||b),hasNext:false}}];\nconst done=b.action==='runExport';\nreturn[{json:{report_code:b.reportId,correlation_id:String(b.correlationId),execution_id:String(b.correlationId),state:done?'COMPLETE':'RPB_RUNNING',stage:done?'COMPLETE':'RPB_EXPORT_ROLES',stage_attempt_count:done?Number(row.stage_attempt_count||1):1,completed_at:done?now.toISOString():row.completed_at,heartbeat_at:now.toISOString(),lease_expires_at:done?null:new Date(now.getTime()+10*60000).toISOString(),callback_received_at:now.toISOString(),last_error:'',hasNext:!done}}];"
-      }
+        "jsCode": "function retryInfo(row) {\n  const text = String(row.last_error || '');\n  if (text.startsWith('RCE_RETRY ')) {\n    try { return JSON.parse(text.slice(10)); } catch { return { kind: 'manual', message: text }; }\n  }\n  // Honor pre-upgrade cooldowns without rewriting their ledger rows.\n  if (/cooldown|rate.limit|status 429|too many requests/i.test(text)) {\n    const seconds = Number(text.match(/(?:approximately|after:?)\\s*(\\d+)\\s*seconds/i)?.[1] || 3600);\n    const observed = Date.parse(row.heartbeat_at || row.last_seen_at || row.updatedAt || 0);\n    return { kind: 'rate', notBefore: new Date(observed + seconds * 1000 + 60000).toISOString(), message: text };\n  }\n  return null;\n}\nfunction sharedCooldown(rows) {\n  return rows.reduce((latest, row) => {\n    const retry = retryInfo(row);\n    return retry?.kind === 'rate' ? Math.max(latest, Date.parse(retry.notBefore) || 0) : latest;\n  }, 0);\n}\nfunction attemptToken(stage, attempt) {\n  return 'rce2:' + $execution.id + ':' + stage + ':' + attempt;\n}\nfunction claim(row, changes) {\n  return { ...row, ...changes, _expected_id: row.id, _expected_state: row.state,\n    _expected_correlation: row.correlation_id ?? null, _expected_heartbeat: row.heartbeat_at ?? null };\n}\nfunction advanceCheckpoint(project) {\n  const request = $(project + ' Action Callback').first().json;\n  const b = request.body || request;\n  if (b.project !== project || b.callbackStage !== project + '_ACTION_COMPLETE' || !b.action || !b.correlationId) throw new Error('Invalid action callback');\n  const row = $input.all().map(i => i.json).find(r => r.id && r.report_code === b.reportId);\n  if (!row) throw new Error('No ledger row for action callback');\n  const expected = { CLA_GEAR_ISSUES: 'runGearIssues', CLA_GEAR_LISTING: 'runGearListing', CLA_CONSUMABLES: 'runConsumables',\n    CLA_DRUMS: 'runDrums', CLA_SHADOW_RESISTANCE: 'runSR', CLA_EXPORT: 'runCLA', RPB_ALL_DATA: 'runAllSheet', RPB_EXPORT_ROLES: 'runExport' };\n  // Ignored callbacks produce NO writes and NO dispatch. Rotate tokens on every result.\n  if (row.state !== project + '_RUNNING' || expected[row.stage] !== b.action || String(row.correlation_id) !== String(b.correlationId)) return [];\n  const now = Date.now(), iso = new Date(now).toISOString();\n  if (b.status !== 'complete' && b.status !== 'skipped') {\n    const message = JSON.stringify(b.errors || b.error || b);\n    const rate = b.error?.is429 || b.error?.type === 'RATE_LIMITED' || /cooldown|status 429|too many requests|rate.limit/i.test(message);\n    const seconds = Number(message.match(/(?:approximately|after:?)\\s*(\\d+)\\s*seconds/i)?.[1] || 3600);\n    const attempt = Number(row.stage_attempt_count || 1);\n    const manual = !rate && (b.error?.isAuthFailure || attempt >= 3);\n    const delay = rate ? seconds * 1000 + 60000 : Math.min(30, 5 * Math.pow(2, Math.max(0, attempt - 1))) * 60000;\n    const notBefore = new Date(now + delay).toISOString();\n    const retry = { kind: rate ? 'rate' : manual ? 'manual' : 'transient', notBefore, message };\n    return [{ json: claim(row, { state: manual ? 'FAILED' : row.state,\n      correlation_id: attemptToken(row.stage, manual ? 'failed' : 'settled'), heartbeat_at: iso,\n      lease_expires_at: manual ? null : notBefore, callback_received_at: iso,\n      last_error: 'RCE_RETRY ' + JSON.stringify(retry) }) }];\n  }\n  const next = { runGearIssues: 'CLA_GEAR_LISTING', runGearListing: 'CLA_CONSUMABLES', runConsumables: 'CLA_DRUMS',\n    runDrums: 'CLA_SHADOW_RESISTANCE', runSR: 'CLA_EXPORT', runCLA: 'RPB_ALL_DATA', runAllSheet: 'RPB_EXPORT_ROLES', runExport: 'COMPLETE' }[b.action];\n  const done = next === 'COMPLETE';\n  return [{ json: claim(row, { state: done ? 'COMPLETE' : next.startsWith('RPB_') ? 'RPB_RUNNING' : 'CLA_RUNNING',\n    stage: next, stage_attempt_count: 1, correlation_id: attemptToken(next, 1), execution_id: String($execution.id),\n    completed_at: done ? iso : row.completed_at, heartbeat_at: iso, callback_received_at: iso,\n    lease_expires_at: done ? null : new Date(now + 10 * 60000).toISOString(), last_error: '' }) }];\n}\nreturn advanceCheckpoint(\"RPB\");"
+      },
+      "alwaysOutputData": false
     },
     {
       "id": "d39d9021-7491-4c66-9b0c-26e12ef4db2a",
@@ -753,7 +785,7 @@
         160
       ],
       "parameters": {
-        "jsCode": "const r=$input.first().json;\nconst keys=['report_code','state','stage','processing_started_at','attempt_count','stage_attempt_count','correlation_id','execution_id','heartbeat_at','lease_expires_at','callback_received_at','completed_at','last_error'];\nconst clean={};\nfor(const key of keys)if(r[key]!==undefined)clean[key]=r[key];\nreturn[{json:clean}];",
+        "jsCode": "const r=$input.first().json;\nconst keys=['report_code','state','stage','processing_started_at','attempt_count','stage_attempt_count','correlation_id','execution_id','heartbeat_at','lease_expires_at','callback_received_at','completed_at','last_error','_expected_id','_expected_state','_expected_correlation','_expected_heartbeat'];\nconst clean={};\nfor(const key of keys)clean[key]=r[key]??null;\nreturn[{json:clean}];",
         "language": "javaScript",
         "mode": "runOnceForAllItems"
       }
@@ -812,7 +844,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.4,
       "position": [
-        280,
+        550,
         1280
       ],
       "credentials": {
@@ -841,7 +873,7 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        560,
+        180,
         1280
       ],
       "executeOnce": true,
@@ -849,7 +881,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const response = $('Fetch Guild Reports from Warcraft Logs').first().json || {};\nif ((response.statusCode || 200) >= 400) throw new Error('Warcraft Logs HTTP ' + response.statusCode);\nconst payload = response.body || response;\nif (payload.errors?.length) throw new Error('Warcraft Logs GraphQL: ' + payload.errors.map(e => e.message).join('; '));\nconst reports = payload.data?.reportData?.reports?.data || [];\nconst ledgerRows = $input.all().map(i => i.json).filter(r => r.report_code);\nconst ledger = new Map(ledgerRows.map(r => [r.report_code, r]));\nconst nowMs = Date.now(), now = new Date(nowMs).toISOString();\nconst stableMs = 15 * 60 * 1000, minimumLiveMs = 60 * 60 * 1000;\nconst protectedStates = new Set(['QUEUED','CLA_RUNNING','RPB_RUNNING','COMPLETE']);\nconst output=[];\nfor (const report of reports) {\n  if (!report.code) continue;\n  const prior=ledger.get(report.code)||{}; if (prior.state==='COMPLETE') continue;\n  const fights=Array.isArray(report.fights)?report.fights:[];\n  const fightCount=fights.length;\n  const combatDuration=fights.reduce((sum,f)=>sum+Math.max(0,Number(f.endTime||0)-Number(f.startTime||0)),0);\n  const hasBossKill=fights.some(f=>f.kill===true);\n  const hasFightInProgress=fights.some(f=>f.inProgress===true);\n  const endMs=Number(report.endTime), startMs=Number(report.startTime);\n  const changed=prior.report_end_at ? Date.parse(prior.report_end_at)!==endMs : false;\n  const firstSeen=prior.first_seen_at||now;\n  const reportLooksLive=nowMs-endMs<stableMs;\n  const liveObserved=Boolean(prior.live_observed||changed);\n  const lastChange=(changed||!prior.last_event_change_at)?now:prior.last_event_change_at;\n  const reportStartMs=Number.isFinite(startMs)&&startMs>0?startMs:Date.parse(firstSeen);\n  const lastChangeMs=Date.parse(lastChange);\n  const minimumReached=Number.isFinite(reportStartMs)&&nowMs-reportStartMs>=minimumLiveMs;\n  const stableLongEnough=!changed&&Number.isFinite(lastChangeMs)&&nowMs-lastChangeMs>=stableMs;\n  const endOldEnough=Number.isFinite(endMs)&&nowMs-endMs>=stableMs;\n  const enoughCombat=hasBossKill||(fightCount>=1&&combatDuration>=60000);\n  const completedUploadEligible=!liveObserved&&endOldEnough&&!hasFightInProgress&&(minimumReached||hasBossKill);\n  let state=prior.state||'DISCOVERED', eligibleAt=prior.eligible_at||null, queuedAt=prior.queued_at||null;\n  if (!protectedStates.has(state)) {\n    if (!enoughCombat) state=reportLooksLive||hasFightInProgress?'LIVE':'DISCOVERED';\n    else if (completedUploadEligible) { state='QUEUED'; eligibleAt=eligibleAt||now; queuedAt=queuedAt||now; }\n    else if (liveObserved && minimumReached && stableLongEnough && endOldEnough && !hasFightInProgress) { state='QUEUED'; eligibleAt=eligibleAt||now; queuedAt=queuedAt||now; }\n    else state=reportLooksLive||changed||hasFightInProgress?'LIVE':'STABILIZING';\n  }\n  output.push({json:{report_code:report.code,expansion:prior.expansion || '__RCE_EXPANSION__',source:prior.source||'warcraftlogs-monitor',requested_by:prior.requested_by||'system',state,first_seen_at:firstSeen,last_seen_at:now,report_start_at:new Date(startMs).toISOString(),report_end_at:new Date(endMs).toISOString(),last_event_change_at:lastChange,fight_count:fightCount,combat_duration_ms:combatDuration,live_observed:liveObserved,eligible_at:eligibleAt,queued_at:queuedAt,processing_started_at:prior.processing_started_at||null,completed_at:prior.completed_at||null,attempt_count:Number(prior.attempt_count||0),last_error:prior.last_error||'',execution_id:$execution.id}});\n}\nreturn output;"
+        "jsCode": "const response = $('Fetch Guild Reports from Warcraft Logs').first().json || {};\n// Persist scanner cooldown in the existing ledger, never into a report row.\nif (response.statusCode === 429) {\n  const now = Date.now(), headers = response.headers || {};\n  const raw = headers['retry-after'] || headers['Retry-After'];\n  const seconds = Number(raw);\n  const until = Math.max(now + 60000, Number.isFinite(seconds) && seconds > 0 ? now + seconds * 1000 : Date.parse(raw) || now + 3600000) + 60000;\n  const notBefore = new Date(until).toISOString();\n  return [{json:{report_code:'WCL_API_COOLDOWN',state:'COOLDOWN',eligible_at:notBefore,last_seen_at:new Date(now).toISOString(),\n    last_error:'RCE_RETRY '+JSON.stringify({kind:'rate',notBefore,message:'Warcraft Logs HTTP 429; scanner paused.'})}}];\n}\nif ((response.statusCode || 200) >= 400) throw new Error('Warcraft Logs HTTP ' + response.statusCode);\nconst payload = response.body || response;\nif (payload.errors?.length) throw new Error('Warcraft Logs GraphQL: ' + payload.errors.map(e => e.message).join('; '));\nconst reports = payload.data?.reportData?.reports?.data || [];\nconst ledgerRows = $('Load Ledger for Warcraft Logs Monitor').all().map(i => i.json).filter(r => r.report_code);\nconst ledger = new Map(ledgerRows.map(r => [r.report_code, r]));\nconst nowMs = Date.now(), now = new Date(nowMs).toISOString();\nconst stableMs = 15 * 60 * 1000, minimumLiveMs = 60 * 60 * 1000;\nconst protectedStates = new Set(['QUEUED','CLA_RUNNING','RPB_RUNNING','COMPLETE','FAILED']);\nconst output=[];\nfor (const report of reports) {\n  if (!report.code) continue;\n  const prior=ledger.get(report.code)||{}; if (protectedStates.has(prior.state)) continue;\n  const fights=Array.isArray(report.fights)?report.fights:[];\n  const fightCount=fights.length;\n  const combatDuration=fights.reduce((sum,f)=>sum+Math.max(0,Number(f.endTime||0)-Number(f.startTime||0)),0);\n  const hasBossKill=fights.some(f=>f.kill===true);\n  const hasFightInProgress=fights.some(f=>f.inProgress===true);\n  const endMs=Number(report.endTime), startMs=Number(report.startTime);\n  const changed=prior.report_end_at ? Date.parse(prior.report_end_at)!==endMs : false;\n  const firstSeen=prior.first_seen_at||now;\n  const reportLooksLive=nowMs-endMs<stableMs;\n  const liveObserved=Boolean(prior.live_observed||changed);\n  const lastChange=(changed||!prior.last_event_change_at)?now:prior.last_event_change_at;\n  const reportStartMs=Number.isFinite(startMs)&&startMs>0?startMs:Date.parse(firstSeen);\n  const lastChangeMs=Date.parse(lastChange);\n  const minimumReached=Number.isFinite(reportStartMs)&&nowMs-reportStartMs>=minimumLiveMs;\n  const stableLongEnough=!changed&&Number.isFinite(lastChangeMs)&&nowMs-lastChangeMs>=stableMs;\n  const endOldEnough=Number.isFinite(endMs)&&nowMs-endMs>=stableMs;\n  const enoughCombat=hasBossKill||(fightCount>=1&&combatDuration>=60000);\n  const completedUploadEligible=!liveObserved&&endOldEnough&&!hasFightInProgress&&(minimumReached||hasBossKill);\n  let state=prior.state||'DISCOVERED', eligibleAt=prior.eligible_at||null, queuedAt=prior.queued_at||null;\n  if (!protectedStates.has(state)) {\n    if (!enoughCombat) state=reportLooksLive||hasFightInProgress?'LIVE':'DISCOVERED';\n    else if (completedUploadEligible) { state='QUEUED'; eligibleAt=eligibleAt||now; queuedAt=queuedAt||now; }\n    else if (liveObserved && minimumReached && stableLongEnough && endOldEnough && !hasFightInProgress) { state='QUEUED'; eligibleAt=eligibleAt||now; queuedAt=queuedAt||now; }\n    else state=reportLooksLive||changed||hasFightInProgress?'LIVE':'STABILIZING';\n  }\n  output.push({json:{report_code:report.code,expansion:prior.expansion || '__RCE_EXPANSION__',source:prior.source||'warcraftlogs-monitor',requested_by:prior.requested_by||'system',state,first_seen_at:firstSeen,last_seen_at:now,report_start_at:new Date(startMs).toISOString(),report_end_at:new Date(endMs).toISOString(),last_event_change_at:lastChange,fight_count:fightCount,combat_duration_ms:combatDuration,live_observed:liveObserved,eligible_at:eligibleAt,queued_at:queuedAt,processing_started_at:prior.processing_started_at||null,completed_at:prior.completed_at||null,attempt_count:Number(prior.attempt_count||0),last_error:prior.last_error||'',execution_id:$execution.id}});\n}\nreturn output;"
       },
       "id": "16329587-6ba5-4e5e-a390-d8257eb535c4",
       "name": "Classify Live, Complete, and Eligible Reports",
@@ -859,7 +891,7 @@
         840,
         1280
       ],
-      "alwaysOutputData": true
+      "alwaysOutputData": false
     },
     {
       "parameters": {
@@ -1463,6 +1495,22 @@
         1560,
         1640
       ]
+    },
+    {
+      "id": "rce-scanner-cooldown-gate",
+      "name": "Scanner Cooldown Gate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        350,
+        1280
+      ],
+      "alwaysOutputData": false,
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "function retryInfo(row) {\n  const text = String(row.last_error || '');\n  if (text.startsWith('RCE_RETRY ')) {\n    try { return JSON.parse(text.slice(10)); } catch { return { kind: 'manual', message: text }; }\n  }\n  // Honor pre-upgrade cooldowns without rewriting their ledger rows.\n  if (/cooldown|rate.limit|status 429|too many requests/i.test(text)) {\n    const seconds = Number(text.match(/(?:approximately|after:?)\\s*(\\d+)\\s*seconds/i)?.[1] || 3600);\n    const observed = Date.parse(row.heartbeat_at || row.last_seen_at || row.updatedAt || 0);\n    return { kind: 'rate', notBefore: new Date(observed + seconds * 1000 + 60000).toISOString(), message: text };\n  }\n  return null;\n}\nfunction sharedCooldown(rows) {\n  return rows.reduce((latest, row) => {\n    const retry = retryInfo(row);\n    return retry?.kind === 'rate' ? Math.max(latest, Date.parse(retry.notBefore) || 0) : latest;\n  }, 0);\n}\nfunction attemptToken(stage, attempt) {\n  return 'rce2:' + $execution.id + ':' + stage + ':' + attempt;\n}\nfunction claim(row, changes) {\n  return { ...row, ...changes, _expected_id: row.id, _expected_state: row.state,\n    _expected_correlation: row.correlation_id ?? null, _expected_heartbeat: row.heartbeat_at ?? null };\n}\nfunction scanGate() {\n  const rows = $input.all().map(i => i.json);\n  if (sharedCooldown(rows) > Date.now() || rows.some(r => ['CLA_RUNNING', 'RPB_RUNNING'].includes(r.state))) return [];\n  return [{ json: { scan: true } }];\n}\nreturn scanGate();"
+      }
     }
   ],
   "connections": {
@@ -1736,7 +1784,7 @@
       "main": [
         [
           {
-            "node": "Fetch Guild Reports from Warcraft Logs",
+            "node": "Load Ledger for Warcraft Logs Monitor",
             "type": "main",
             "index": 0
           }
@@ -1747,7 +1795,7 @@
       "main": [
         [
           {
-            "node": "Load Ledger for Warcraft Logs Monitor",
+            "node": "Classify Live, Complete, and Eligible Reports",
             "type": "main",
             "index": 0
           }
@@ -1758,7 +1806,7 @@
       "main": [
         [
           {
-            "node": "Classify Live, Complete, and Eligible Reports",
+            "node": "Scanner Cooldown Gate",
             "type": "main",
             "index": 0
           }
@@ -1843,6 +1891,17 @@
         [
           {
             "node": "Return Portal Intake Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scanner Cooldown Gate": {
+      "main": [
+        [
+          {
+            "node": "Fetch Guild Reports from Warcraft Logs",
             "type": "main",
             "index": 0
           }

@@ -6,7 +6,16 @@ CLA and RPB are separate Google Sheet based Apps Script tools. This repo adds au
 
 The automation runtime is organized by expansion. Each expansion lane owns the configured CLA/RPB sheet pair, Web App URLs, queue state, and WarcraftLogs API pacing for that expansion. Manual submissions and automatic WarcraftLogs group monitoring feed the same lane.
 
-The upstream CLA/RPB sheets are community-maintained and vary by game era. This repo owns only the enhancement layer: documentation, Worker proxy support, Warcraft Logs request-control scaffolding, automation patches, and Warcraft Logs API wrapper scaffolding. See `Docs/VERSION_ORGANIZATION.md` for expansion-specific credits and support status.
+The upstream CLA/RPB sheets are community-maintained and vary by game era. This repo owns only the enhancement layer: documentation, Worker/self-hosted proxy support, Warcraft Logs request-control scaffolding, automation patches, and Warcraft Logs API wrapper scaffolding. See `Docs/VERSION_ORGANIZATION.md` for expansion-specific credits and support status.
+
+### Ecosystem Boundaries & V2-Only Trajectory
+
+- **RCE** *(this repo)*: Owns core enhancements, n8n automation, proxy support, and the WCL adapter layer.
+- **RCE-Ports** *(planned)*: Owns standalone V2 migration ports for all CLA/RPB sheets across supported eras.
+- **RCE-Forever**: Owns the Forever release / port of the CLA and RPB sheets.
+- **RCE-Proxy**: Standalone Cloudflare Worker mirror for 1-click user deployment.
+
+When Warcraft Logs V1 is retired, legacy V1 compatibility features in `RCE` will be sunsetted and the repository will be restructured around a **V2-only adapter** paired with core enhancements, automation, and proxy support.
 
 | Boundary | CLA | RPB |
 |---|---|---|
