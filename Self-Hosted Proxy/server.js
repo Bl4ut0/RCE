@@ -24,10 +24,13 @@ const WCL_V2_LAUNCH_SPACING_MS = parseIntegerEnv('WCL_V2_LAUNCH_SPACING_MS', 0, 
 const DISCORD_QUEUE_INTERVAL_MS = parseIntegerEnv('DISCORD_QUEUE_INTERVAL_MS', 500, 0);
 const DISCORD_REQUEST_TIMEOUT_MS = parseIntegerEnv('DISCORD_REQUEST_TIMEOUT_MS', 30000, 1000);
 
-const ALLOWED_HOSTS = new Set([
-  'classic.warcraftlogs.com',
-  'www.warcraftlogs.com',
-]);
+// Every Warcraft Logs site (www, classic, vanilla, sod, fresh, tbc, forever, ...), API paths only.
+const WCL_HOST_PATTERN = /^[a-z]+\.warcraftlogs\.com$/;
+
+function isAllowedWclTarget(targetUrl) {
+  return WCL_HOST_PATTERN.test(targetUrl.hostname) &&
+    (targetUrl.pathname.startsWith('/v1/') || targetUrl.pathname === '/api/v2/client' || targetUrl.pathname === '/oauth/token');
+}
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 
 // Local in-memory caches
@@ -217,8 +220,8 @@ app.post('/wcl', async (req, res) => {
     return res.status(400).send('Invalid Target URL');
   }
 
-  if (!ALLOWED_HOSTS.has(parsedUrl.hostname)) {
-    return res.status(403).send(`Forbidden Target Hostname: ${parsedUrl.hostname}`);
+  if (!isAllowedWclTarget(parsedUrl)) {
+    return res.status(403).send(`Forbidden Warcraft Logs target: ${parsedUrl.hostname}${parsedUrl.pathname}`);
   }
 
   if (parsedUrl.protocol !== 'https:' || parsedUrl.port) {

@@ -7,10 +7,13 @@
  *   - /wcl (or x-wcl-proxy-secret header)      -> Warcraft Logs Proxy
  */
 
-const ALLOWED_HOSTS = new Set([
-  'classic.warcraftlogs.com',
-  'www.warcraftlogs.com',
-]);
+// Every Warcraft Logs site (www, classic, vanilla, sod, fresh, tbc, forever, ...), API paths only.
+const WCL_HOST_PATTERN = /^[a-z]+\.warcraftlogs\.com$/;
+
+function isAllowedWclTarget(targetUrl) {
+  return WCL_HOST_PATTERN.test(targetUrl.hostname) &&
+    (targetUrl.pathname.startsWith('/v1/') || targetUrl.pathname === '/api/v2/client' || targetUrl.pathname === '/oauth/token');
+}
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 
@@ -342,25 +345,13 @@ function validateEnvelope(envelope) {
     return { ok: false, status: 400, error: 'Target must use HTTPS' };
   }
 
-  if (!ALLOWED_HOSTS.has(targetUrl.hostname)) {
-    return { ok: false, status: 400, error: 'Target host is not allowed' };
+  if (!isAllowedWclTarget(targetUrl)) {
+    return { ok: false, status: 400, error: 'Target is not an allowed Warcraft Logs API address' };
   }
 
   const method = (envelope.method || 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'POST') {
     return { ok: false, status: 405, error: 'Target method is not allowed' };
-  }
-
-  if (targetUrl.hostname === 'classic.warcraftlogs.com' && !targetUrl.pathname.startsWith('/v1/')) {
-    return { ok: false, status: 400, error: 'Classic target path is not allowed' };
-  }
-
-  if (targetUrl.hostname === 'www.warcraftlogs.com') {
-    const allowedV2Path = targetUrl.pathname === '/api/v2/client';
-    const allowedTokenPath = targetUrl.pathname === '/oauth/token';
-    if (!allowedV2Path && !allowedTokenPath) {
-      return { ok: false, status: 400, error: 'Warcraft Logs target path is not allowed' };
-    }
   }
 
   return { ok: true };
